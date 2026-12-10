@@ -2,226 +2,137 @@
 
 [![codecov](https://codecov.io/gh/deathm4sterz/dm4z-discord-app/branch/main/graph/badge.svg)](https://codecov.io/gh/deathm4sterz/dm4z-discord-app)
 
-Multi-game Discord bot implemented in Python with `py-cord`. Supports AoE2 and CS2 with a pluggable game service architecture, SQLite persistence, and background stat tracking.
+A Discord bot for game communities, written in Python with `py-cord`. Members link their game accounts, and the server gets profile cards, a leaderboard and live match posts built from those links.
 
-## Architecture
+| Game | Linking and profiles | Leaderboard | Match posts |
+|---|---|---|---|
+| Age of Empires II | Yes | Yes | Yes |
+| Counter-Strike 2 | Yes, with a Leetify API key | Yes | No |
 
-```dot
-digraph architecture {
-    rankdir=TB
-    node [shape=box style="rounded,filled" fontname="Helvetica" fontsize=10]
-    edge [fontname="Helvetica" fontsize=9]
+Counter-Strike 2 is offered only when `LEETIFY_API_KEY` is set.
 
-    subgraph cluster_discord {
-        label="Discord" style=dashed
-        Users [label="Users" fillcolor="#7289da" fontcolor=white]
-        Bot [label="Bot" fillcolor="#5865f2" fontcolor=white]
-        Events [label="Event Handlers" fillcolor="#99aab5"]
-    }
+## Commands
 
-    subgraph cluster_commands {
-        label="Commands" style=dashed
-        Link [label="/link  /unlink" fillcolor="#e8f5e9"]
-        Approve [label="/approve  /reject  /pending" fillcolor="#e8f5e9"]
-        Profile [label="/profile" fillcolor="#e8f5e9"]
-        GuildCfg [label="/guild_config" fillcolor="#e8f5e9"]
-        Age [label="/age" fillcolor="#fff3e0"]
-        LB [label="/leaderboard" fillcolor="#fff3e0"]
-        MI [label="/match_info" fillcolor="#fff3e0"]
-    }
+Every command is a slash command and works only inside a server.
 
-    subgraph cluster_services {
-        label="Services" style=dashed
-        Registry [label="GameRegistry" fillcolor="#e3f2fd"]
-        AoE2 [label="Aoe2Service" fillcolor="#e3f2fd"]
-        CS2 [label="Cs2Service" fillcolor="#e3f2fd"]
-        API_AoE2 [label="aoe2companion\naoe2insights" shape=component fillcolor="#f5f5f5"]
-        API_CS2 [label="Leetify API" shape=component fillcolor="#f5f5f5"]
-    }
+### Members
 
-    subgraph cluster_persistence {
-        label="Persistence" style=dashed
-        DB [label="SQLite\n(aiosqlite)" shape=cylinder fillcolor="#fce4ec"]
-    }
+| Command | What it does |
+|---|---|
+| `/link [game] [player]` | Link a game account. Searches by name where the game allows it and asks for confirmation. |
+| `/accounts` | Your links: status in this server, match posts, change account, unlink. |
+| `/profile [member] [game] [player]` | Stats card for you, a member, or any player by name or ID. |
+| `/leaderboard [game] [mode]` | The server's linked members ranked by rating, in pages of ten. |
+| `/live [game]` | Matches the server's members are playing right now. |
+| `/match_info <link or id>` | Join, spectate and analysis buttons for an AoE2 match. |
+| `/age [user]` | Creation date of a Discord account. |
+| `/help` | The commands you may use. |
+| Right-click a member, Apps, **Game profile** | The member's stats card, shown only to you. |
 
-    subgraph cluster_background {
-        label="Background" style=dashed
-        StatFetcher [label="StatFetcher\n(every 30 min)" fillcolor="#f3e5f5"]
-    }
+The bot also answers a pasted `aoe2de://` lobby link with the same buttons as `/match_info`, because Discord does not make such links clickable.
 
-    CmdUsage [label="Command Usage\nTracker" fillcolor="#eeeeee"]
+### Moderators and admins
 
-    Users -> Bot [label="slash commands"]
-    Bot -> Events [label="events"]
-    Bot -> {Link Approve Profile GuildCfg Age LB MI}
+| Command | Default permission | What it does |
+|---|---|---|
+| `/requests` | Manage Roles | Link requests that are waiting, one card at a time, with Approve and Deny. |
+| `/links [member] [game] [status]` | Manage Roles | Every link in the server. Pick one to switch its match posts off or remove it from the server. |
+| `/setup` | Manage Server | Settings panel: games and channels, match posts, moderation, status. |
 
-    Link -> Registry
-    Approve -> Registry
-    Profile -> Registry
-    Registry -> AoE2
-    Registry -> CS2
-    AoE2 -> API_AoE2
-    CS2 -> API_CS2
+Each link request is also posted as a card in the mod channel. Its buttons keep working after a restart.
 
-    Link -> DB
-    Approve -> DB
-    Profile -> DB
-    GuildCfg -> DB
-    Events -> DB
+## How it works
 
-    StatFetcher -> Registry
-    StatFetcher -> DB
-
-    Bot -> CmdUsage [label="before_invoke"]
-    CmdUsage -> DB
-}
-```
-
-## Features
-
-### General commands
-
-- `/age` -- account creation date for a user
-- `/match_info` -- extracts a 9-digit match ID from text/link and posts action buttons
-- Automatic message listener for `aoe2de` links
-
-### Game commands
-
-- `/profile [member] [player_name] [profile_id]` -- channel-aware game profile (AoE2 embeds, CS2 Leetify embeds)
-- `/leaderboard` -- server-local AoE2 leaderboard via aoe2insights
-### Account linking & moderation
-
-- `/link <game> <account_id>` -- submit a link request (pending moderator approval)
-- `/unlink <game>` -- remove a linked game account
-- `/approve <member> <game>` -- approve a pending link (mod-only)
-- `/reject <member> <game>` -- reject a pending link (mod-only)
-- `/pending [game]` -- list pending link requests (mod-only)
-
-### Guild configuration
-
-- `/guild_config register_game <game> <channel>` -- register a game for the server
-- `/guild_config disable_game <game>` -- disable a game
-
-### Background jobs
-
-- **Stat fetcher** -- polls game APIs every 30 minutes for all approved accounts, caching results in the database
+- **Setup:** an admin runs `/setup`, picks a channel for each game and a mod channel. The bot posts a panel with a "Link account" button in each game channel.
+- **Linking:** a link belongs to the member and is used per server. With approval switched on, it waits for a moderator. The member is told the decision by DM.
+- **Profiles:** stored profiles are refreshed in the background. A run starts every 5 minutes and takes up to 50 players whose profile is older than 30 minutes.
+- **Match posts:** the bot listens to the AoE2 match feed for members who switched match posts on. Each match gets one post per server, which is replaced by the result when the match ends. A restart or a feed outage does not produce duplicate posts.
+- **Alerts:** the mod channel hears about a match feed that has been down for five minutes, about setup problems once a day, and about requests that have waited more than a day.
 
 ## Requirements
 
-- Python 3.12+
-- Poetry 1.8+
-- Discord bot token with message content intent enabled
+- Python 3.13
+- Poetry
+- A Discord application with the **Server Members** and **Message Content** intents enabled
+- In each game channel and the mod channel: View Channel, Send Messages and Embed Links. The bot pins its panel where it is allowed to pin messages.
 
-## Local setup
+## Configuration
+
+| Variable | CLI option | Default | Meaning |
+|---|---|---|---|
+| `DISCORD_TOKEN` | `--discord-token` | required | Bot token |
+| `LOG_LEVEL` | `--log-level` | `INFO` | Log level |
+| `DATABASE_PATH` | `--database-path` | `dm4z_bot.db` | SQLite database file |
+| `LEETIFY_API_KEY` | `--leetify-api-key` | none | Enables Counter-Strike 2 |
+
+A CLI option wins over the environment. A `.env` file in the project root is read on start.
+
+## Running
 
 ```bash
 poetry install --with dev
+poetry run python -m dm4z_bot.app
 ```
 
-Create a `.env` file:
-
-```env
-DISCORD_TOKEN=your_token_here
-LOG_LEVEL=INFO
-DATABASE_PATH=dm4z_bot.db
-```
-
-Run locally:
+With Docker:
 
 ```bash
-poetry run python -m src.main
+docker compose up --build
 ```
 
-CLI arguments (`--discord-token`, `--log-level`, `--debug-guild-id`, `--database-path`) override env vars.
+The image runs as a non-root user and keeps the database in the `/app/data` volume.
 
-## Test Suite
+On start the bot upgrades its database, registers its commands with Discord and resumes the match feeds. Use a separate bot token and a separate database file for testing, because both are changed on start.
 
-Run lint and tests locally:
+### Upgrading from 0.x
+
+Version 1.0.0 is a rewrite with a new database schema and a new command list.
+
+1. Take a copy of the database and run the dry run on it. It opens the file read-only and prints row counts and conflicts:
+
+   ```bash
+   poetry run python -m dm4z_bot.db.legacy_report path/to/copy.db
+   ```
+
+2. Stop the old bot and start the new one with the same database file. It writes `<database>.v3.bak` before it upgrades the file.
+3. Run `/setup` in each server and clear the problems it lists.
+
+Rolling back means starting the old image with the `.v3.bak` file. Links and settings made after the upgrade are lost, so decide within the first day.
+
+## Development
 
 ```bash
 poetry run ruff check .
 poetry run pytest
 ```
 
-If you are using the project virtualenv (`.venv`) directly:
+Without Poetry on the path, use the virtualenv directly, for example `.venv/Scripts/python.exe -m pytest` on Windows.
 
-```bash
-. .venv/Scripts/activate
-PYTHONPATH=src python -m ruff check .
-PYTHONPATH=src python -m pytest -q
-```
-
-> **Note:** `.venv` is the preferred virtual environment directory for this project.
-
-### Reviewing Results
-
-- `ruff check` passes when output is `All checks passed!`.
-- `pytest` is configured to enforce code coverage:
-  - coverage source: `src/`
-  - minimum required coverage: `100%`
-  - failing coverage exits non-zero (`--cov-fail-under=100`)
-- terminal coverage details are shown with missing lines (`--cov-report=term-missing`)
-- XML coverage report is written to `coverage.xml` for CI/report tooling
-- CI uploads coverage to Codecov:
-  - project dashboard: <https://codecov.io/gh/deathm4sterz/dm4z-discord-app>
-  - pull requests include Codecov status checks against `.codecov.yml`
-
-### Common Failures
-
-- `ModuleNotFoundError: dm4z_bot`:
-  - run tests with `PYTHONPATH=src` (or use Poetry which resolves package paths)
-- coverage failure:
-  - pytest output includes exact files/lines below threshold
-- upstream dependency warnings:
-  - warnings from py-cord internals can appear without indicating a test failure
-
-## Docker
-
-Build and run:
-
-```bash
-docker compose up --build
-```
-
-The container expects:
-
-- `DISCORD_TOKEN`
-- `LOG_LEVEL` (optional, default `INFO`)
-- `DATABASE_PATH` (optional, default `dm4z_bot.db`)
+- `ruff check` must report `All checks passed!`.
+- `pytest` fails below 100% line and branch coverage of `src/`.
+- CI runs both and uploads coverage to Codecov.
 
 ## Project layout
 
 ```text
-src/
-  main.py
-  dm4z_bot/
-    bot.py
-    config.py
-    commands/
-      age.py
-      approve.py          # /approve, /reject, /pending
-      guild_config.py
-      leaderboard.py
-      link.py             # /link, /unlink
-      match_info.py
-      profile.py          # /profile (channel-aware, AoE2 + CS2 embeds)
-    database/
-      db.py               # async SQLite manager
-      migrations.py        # schema versioning
-    events/
-      guild_events.py      # on_guild_join / on_guild_remove
-      member_events.py     # on_member_join / on_member_remove
-      message_handler.py
-    services/
-      aoe2_api.py          # low-level AoE2 HTTP client
-      games/
-        base.py            # GameService protocol
-        aoe2_service.py
-        cs2_service.py
-        registry.py        # GameRegistry
-    tasks/
-      stat_fetcher.py      # 30-min background loop
-    utils/
-tests/
+src/dm4z_bot/
+  app.py        bot class and wiring; entry point
+  config.py     settings from environment and CLI
+  core/         models, clock and rules with no I/O
+  db/           connection, migrations and repositories (the only SQL)
+  games/        adapter interface, registry and shared HTTP client
+    aoe2/       aoe2companion client, parser, cards, live match feed
+    cs2/        Leetify client, parser, cards
+  services/     use cases: linking, approvals, profiles, leaderboard,
+                match tracking, match feeds, settings, health
+  ui/           screens, cards and the Discord side of the Messenger
+  cogs/         commands, Discord events and schedules
+tests/          mirrors src/; shared fakes live in tests/support/
+scripts/        systemd timer that uploads the database to a Discord webhook
 ```
 
+A new game needs one package under `games/` that implements the adapter interface in `games/base.py`, and one line in `build_registry` in `app.py`.
+
+## Planned
+
+`/teams`, `/compare`, `/follow`, linking on a member's behalf, the weekly leaderboard post and rank roles are not built yet.
