@@ -34,4 +34,4 @@ VOLUME ["/app/data"]
 
 WORKDIR /app/src
 
-CMD ["python", "-m", "main"]
+CMD ["python", "-m", "dm4z_bot.app"]

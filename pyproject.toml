@@ -1,7 +1,7 @@
 [tool.poetry]
 name = "dm4z-discord-app"
-version = "0.3.0"
-description = "AoE2 Discord bot implemented in Python with py-cord."
+version = "1.0.0"
+description = "Discord bot for game communities: account linking, profiles, leaderboards and match posts."
 authors = ["dm4z contributors"]
 readme = "README.md"
 packages = [{ include = "dm4z_bot", from = "src" }]
