@@ -80,7 +80,13 @@ With Docker:
 docker compose up --build
 ```
 
-The image runs as a non-root user and keeps the database in the `/app/data` volume.
+The image runs as a non-root user (`botuser`, user ID 1000) and keeps the database in the `/app/data` volume.
+
+If you mount a folder from the host for the database instead, that user must be able to create files in it. The bot stops with `Cannot open the database file` and the reason when it cannot. On the host:
+
+```bash
+sudo chown -R 1000:1000 path/to/the/folder
+```
 
 On start the bot upgrades its database, registers its commands with Discord and resumes the match feeds. Use a separate bot token and a separate database file for testing, because both are changed on start.
 
@@ -94,7 +100,7 @@ Version 1.0.0 is a rewrite with a new database schema and a new command list.
    poetry run python -m dm4z_bot.db.legacy_report path/to/copy.db
    ```
 
-2. Stop the old bot and start the new one with the same database file. It writes `<database>.v3.bak` before it upgrades the file.
+2. Stop the old bot and start the new one with the same database file. It writes `<database>.v3.bak` beside the database before it upgrades the file, and does not upgrade if it cannot write that copy.
 3. Run `/setup` in each server and clear the problems it lists.
 
 Rolling back means starting the old image with the `.v3.bak` file. Links and settings made after the upgrade are lost, so decide within the first day.

@@ -9,7 +9,7 @@ import discord
 
 from dm4z_bot.config import Settings, load_settings
 from dm4z_bot.core.clock import Clock, SystemClock
-from dm4z_bot.db.database import Database
+from dm4z_bot.db.database import Database, DatabaseFileError
 from dm4z_bot.games.aoe2.adapter import Aoe2Adapter
 from dm4z_bot.games.cs2.adapter import Cs2Adapter
 from dm4z_bot.games.registry import GameRegistry
@@ -20,7 +20,8 @@ from dm4z_bot.ui.requests import RequestCardView
 
 APP_LOGGER_NAME = "dm4z_bot"
 
-logger = logging.getLogger(__name__)
+# Not `__name__`: started with `python -m dm4z_bot.app`, this module is `__main__`, outside the app logger.
+logger = logging.getLogger(f"{APP_LOGGER_NAME}.app")
 
 EXTENSIONS: tuple[str, ...] = (
     "dm4z_bot.cogs.members",
@@ -115,6 +116,10 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(run(settings))
     except KeyboardInterrupt:
         logger.info("Stopped by the operator")
+    except DatabaseFileError as error:
+        # The operator can fix this one, so say what is wrong without a traceback.
+        logger.error("%s", error)
+        raise SystemExit(1) from error
 
 
 if __name__ == "__main__":  # pragma: no cover

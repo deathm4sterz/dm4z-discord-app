@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -12,7 +14,7 @@ from dm4z_bot import app as app_module
 from dm4z_bot.app import EXTENSIONS, App, build_registry, configure_logging, main, parse_args, run
 from dm4z_bot.config import Settings
 from dm4z_bot.core.models import LinkStatus, PostState
-from dm4z_bot.db.database import Database
+from dm4z_bot.db.database import Database, DatabaseFileError
 from dm4z_bot.db.repos.guilds import GuildRepo
 from dm4z_bot.db.repos.matches import MatchRepo
 from dm4z_bot.games.registry import GameRegistry
@@ -247,3 +249,35 @@ def test_main_ends_quietly_on_ctrl_c(monkeypatch: pytest.MonkeyPatch, caplog: py
         main([])
 
     assert caplog.records[-1].getMessage() == "Stopped by the operator"
+
+
+def test_main_reports_a_database_file_problem_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    problem = "Cannot open the database file /opt/db/bot.db (unable to open database file)."
+
+    async def blocked(settings: Settings) -> None:
+        raise DatabaseFileError(problem)
+
+    monkeypatch.setattr(app_module, "load_settings", lambda args: SETTINGS)
+    monkeypatch.setattr(app_module, "configure_logging", lambda level: None)
+    monkeypatch.setattr(app_module, "run", blocked)
+
+    with caplog.at_level(logging.ERROR, logger="dm4z_bot.app"), pytest.raises(SystemExit) as stopped:
+        main([])
+
+    assert stopped.value.code == 1
+    record = caplog.records[-1]
+    assert (record.levelno, record.getMessage(), record.exc_info) == (logging.ERROR, problem, None)
+
+
+def test_started_as_a_module_its_own_messages_reach_the_log(tmp_path: Path) -> None:
+    """`python -m dm4z_bot.app` runs the module as `__main__`, which is not under the app logger by name."""
+    command = [sys.executable, "-m", "dm4z_bot.app", "--discord-token", "not-a-token"]
+    command += ["--database-path", str(tmp_path / "missing" / "bot.db")]
+
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+
+    assert done.returncode == 1
+    assert "ERROR dm4z_bot.app - Cannot open the database file" in done.stderr
+    assert "Traceback" not in done.stderr

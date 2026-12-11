@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import sqlite3
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import ContextVar, Token
@@ -24,6 +26,41 @@ _ACTIVE_TX: ContextVar[object | None] = ContextVar("dm4z_active_tx", default=Non
 
 class MigrationError(RuntimeError):
     """A migration left the database in a state that fails its own checks."""
+
+
+class DatabaseFileError(RuntimeError):
+    """The database file, or the backup copy beside it, cannot be opened or written."""
+
+
+def _current_user() -> str:
+    getuid = getattr(os, "getuid", None)  # not there on Windows
+    return f"user ID {getuid()}" if getuid else "the user the bot runs as"
+
+
+def _access_problem(path: Path) -> str | None:
+    """What the file system says is in the way of using `path`, if anything."""
+    folder = path.parent
+    if not folder.is_dir():
+        return f"The folder {folder} does not exist."
+    if not os.access(folder, os.W_OK | os.X_OK):
+        return (
+            f"The folder {folder} is not writable by {_current_user()}. The bot creates files beside the database: "
+            "SQLite's -wal and -shm files, and a backup copy before an upgrade. "
+            "With Docker, make the mounted host folder writable for that user."
+        )
+    if path.is_dir():
+        return "That path is a folder, not a file."
+    if path.exists() and not os.access(path, os.R_OK | os.W_OK):
+        return f"The file cannot be read and written by {_current_user()}."
+    return None
+
+
+def _file_error(what: str, path: Path, error: sqlite3.OperationalError) -> DatabaseFileError:
+    """Name the file and SQLite's complaint, and add the reason when the file system shows one."""
+    path = path.resolve()
+    message = f"{what} {path} ({error})."
+    problem = _access_problem(path)
+    return DatabaseFileError(f"{message} {problem}" if problem else message)
 
 
 @dataclass(frozen=True)
@@ -89,16 +126,27 @@ class Database:
         return self._conn
 
     async def connect(self) -> None:
-        self._conn = await aiosqlite.connect(self.path, isolation_level=None)
-        self._conn.row_factory = aiosqlite.Row
         try:
-            await self._conn.execute("PRAGMA journal_mode=WAL")
+            await self._open()
             await self._migrate()
-            await self._conn.execute("PRAGMA foreign_keys=ON")
+            await self.conn.execute("PRAGMA foreign_keys=ON")
         except BaseException:
             await self.close()
             raise
         logger.info("Database connected: %s", self.path)
+
+    async def _open(self) -> None:
+        try:
+            self._conn = await aiosqlite.connect(self.path, isolation_level=None)
+            self._conn.row_factory = aiosqlite.Row
+            await self._conn.execute("PRAGMA journal_mode=WAL")
+            # SQLite quietly opens a file it may not write as read-only, and BEGIN IMMEDIATE does not object
+            # either. A write that is rolled back finds out now instead of at the first real write.
+            await self._conn.execute("BEGIN IMMEDIATE")
+            await self._conn.execute("CREATE TABLE dm4z_write_check (id INTEGER)")
+            await self._conn.execute("ROLLBACK")
+        except sqlite3.OperationalError as error:
+            raise _file_error("Cannot open the database file", Path(self.path), error) from error
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -182,5 +230,9 @@ class Database:
         if target.exists():
             logger.info("Backup %s already exists, keeping it", target)
             return
-        await self.conn.execute("VACUUM INTO ?", (str(target),))
+        try:
+            await self.conn.execute("VACUUM INTO ?", (str(target),))
+        except sqlite3.OperationalError as error:
+            what = "The database was not upgraded, because the bot cannot write its backup copy"
+            raise _file_error(what, target, error) from error
         logger.info("Database copied to %s before upgrading", target)

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
+import stat
 from pathlib import Path
 
 import aiosqlite
 import pytest
 
-from dm4z_bot.db.database import Database, MigrationError
+from dm4z_bot.db.database import Database, DatabaseFileError, MigrationError
 from dm4z_bot.db.migrations import MIGRATIONS, Migration, sql_migration
 from tests.support.legacy_db import LEGACY_MIGRATIONS, add_guild, open_legacy_db
 
@@ -200,6 +202,7 @@ async def test_new_file_database_needs_no_backup(tmp_path: Path) -> None:
     again = Database(path)
     await again.connect()
     assert await again.schema_version() == 4
+    assert "dm4z_write_check" not in await _table_names(again)
     await again.close()
 
 
@@ -223,3 +226,145 @@ async def test_memory_database_upgrade_skips_the_backup() -> None:
     await db._migrate()
     assert await db.schema_version() == 4
     await db.close()
+
+
+def _sqlite_refuses_to_open(monkeypatch: pytest.MonkeyPatch, complaint: str = "unable to open database file") -> None:
+    async def refuse(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError(complaint)
+
+    monkeypatch.setattr(aiosqlite, "connect", refuse)
+
+
+def _belongs_to_someone_else(monkeypatch: pytest.MonkeyPatch, denied: Path) -> None:
+    """Make one path look like the bot's user may not use it, as on a folder mounted from a Docker host."""
+    real = os.access
+
+    def access(path: str | os.PathLike[str], mode: int) -> bool:
+        return Path(path) != denied.resolve() and real(path, mode)
+
+    monkeypatch.setattr(os, "access", access)
+
+
+async def test_missing_folder_is_named(tmp_path: Path) -> None:
+    path = tmp_path / "missing" / "bot.db"
+    db = Database(str(path))
+
+    with pytest.raises(DatabaseFileError) as caught:
+        await db.connect()
+
+    assert str(caught.value) == (
+        f"Cannot open the database file {path.resolve()} (unable to open database file). "
+        f"The folder {path.resolve().parent} does not exist."
+    )
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    assert db._conn is None
+
+
+async def test_database_path_that_is_a_folder_is_named(tmp_path: Path) -> None:
+    path = tmp_path / "bot.db"
+    path.mkdir()
+
+    with pytest.raises(DatabaseFileError) as caught:
+        await Database(str(path)).connect()
+
+    assert str(caught.value).endswith("That path is a folder, not a file.")
+
+
+@pytest.mark.parametrize(("uid", "who"), [(1000, "user ID 1000"), (None, "the user the bot runs as")])
+async def test_folder_the_bot_may_not_write_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uid: int | None, who: str
+) -> None:
+    _sqlite_refuses_to_open(monkeypatch)
+    _belongs_to_someone_else(monkeypatch, tmp_path)
+    if uid is None:
+        monkeypatch.delattr(os, "getuid", raising=False)  # Windows has none
+    else:
+        monkeypatch.setattr(os, "getuid", lambda: uid, raising=False)
+
+    with pytest.raises(DatabaseFileError) as caught:
+        await Database(str(tmp_path / "bot.db")).connect()
+
+    message = str(caught.value)
+    assert f"The folder {tmp_path.resolve()} is not writable by {who}." in message
+    assert "a backup copy before an upgrade" in message
+    assert message.endswith("With Docker, make the mounted host folder writable for that user.")
+
+
+async def test_file_the_bot_may_not_write_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "bot.db"
+    path.touch()
+    _sqlite_refuses_to_open(monkeypatch)
+    _belongs_to_someone_else(monkeypatch, path)
+
+    with pytest.raises(DatabaseFileError) as caught:
+        await Database(str(path)).connect()
+
+    assert "The file cannot be read and written by" in str(caught.value)
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1000)() == 0, reason="root may write any file")
+async def test_read_only_database_file_is_refused_at_the_start(tmp_path: Path) -> None:
+    path = tmp_path / "bot.db"
+    plain = sqlite3.connect(path)
+    plain.execute("PRAGMA journal_mode=WAL")  # as the bot leaves it, so that opening it writes nothing
+    plain.execute("CREATE TABLE kept (id INTEGER)")
+    plain.commit()
+    plain.close()
+    path.chmod(stat.S_IREAD)
+
+    db = Database(str(path))
+    try:
+        with pytest.raises(DatabaseFileError) as caught:
+            await db.connect()
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    message = str(caught.value)
+    assert message.startswith(f"Cannot open the database file {path.resolve()} (attempt to write a readonly database).")
+    assert "The file cannot be read and written by" in message
+    assert db._conn is None
+
+
+async def test_open_error_with_nothing_wrong_on_disk_keeps_to_what_sqlite_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "bot.db"
+    _sqlite_refuses_to_open(monkeypatch, "database is locked")
+
+    with pytest.raises(DatabaseFileError) as caught:
+        await Database(str(path)).connect()
+
+    assert str(caught.value) == f"Cannot open the database file {path.resolve()} (database is locked)."
+
+
+async def test_upgrade_stops_when_the_backup_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = str(tmp_path / "bot.db")
+    legacy = await open_legacy_db(path)
+    await add_guild(legacy, 1, mod_channel_id=55)
+    await legacy.close()
+    backup = Path(f"{path}.v3.bak")
+    execute = aiosqlite.Connection.execute
+
+    async def no_copy(conn: aiosqlite.Connection, sql: str, parameters: tuple[object, ...] = ()) -> aiosqlite.Cursor:
+        if sql.startswith("VACUUM INTO"):
+            raise sqlite3.OperationalError(f"unable to open database: {backup}")
+        return await execute(conn, sql, parameters)
+
+    db = Database(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(aiosqlite.Connection, "execute", no_copy)
+        with pytest.raises(DatabaseFileError) as caught:
+            await db.connect()
+
+    message = str(caught.value)
+    assert message.startswith("The database was not upgraded, because the bot cannot write its backup copy")
+    assert str(backup.resolve()) in message
+    assert db._conn is None
+    assert not backup.exists()
+
+    untouched = await open_legacy_db(path)
+    assert await untouched.schema_version() == 3
+    assert await untouched.fetch_all("SELECT guild_id, mod_channel_id FROM guilds") == [
+        {"guild_id": 1, "mod_channel_id": 55}
+    ]
+    await untouched.close()
